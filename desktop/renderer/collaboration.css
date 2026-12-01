@@ -29,6 +29,18 @@
 }
 .project-choice span { overflow-wrap: anywhere; }
 .project-choice small { flex-shrink: 0; color: var(--muted); }
+.project-choice .unread-pill, .unread-pill { background: #fbe6df; color: #9e322a; border-radius: 20px; padding: 2px 7px; font-size: 12px; }
+.view-tabs .unread-pill { margin-inline-start: 5px; }
+.live-label { display: block; color: var(--muted); margin-top: 3px; }
+.contribution-panel { display: grid; gap: 10px; }
+.contribution-panel select { max-width: 340px; }
+.contribution-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 10px; }
+.contribution-grid section { padding: 12px; background: var(--surface-muted); border-radius: 8px; min-width: 0; }
+.contribution-grid h4 { margin: 0 0 10px; }
+.contribution-grid ul { list-style: none; margin: 0; padding: 0; }
+.contribution-grid li { display: grid; gap: 2px; padding: 7px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.contribution-grid li small { color: var(--muted); }
+.review-commit { overflow-wrap: anywhere; }
 .project-choice.current-project { color: #204e9f; background: var(--accent-soft); border-color: #bad1f0; }
 .project-actions { margin-top: 9px; }
 .project-actions button { font-size: 13px; padding-inline: 8px; }

@@ -6,6 +6,9 @@ import GitSettings from './GitSettings.vue';
 import OperationDialog from './OperationDialog.vue';
 const page = ref('workspace');
 const state = ref({ workspaces: [], notes: {}, gitBindings: {}, settings: { serverUrl: 'http://localhost:8080' }, scope: 'offline', user: null });
+const live = ref({ scope: 'offline', state: 'offline', projects: [] });
+const unread = computed(() => live.value.scope === state.value.scope
+  ? live.value.projects.reduce((total, project) => total + project.unread, 0) : 0);
 const current = ref(null), entries = ref([]), relative = ref(''), selected = ref(null), note = ref(''), savedNote = ref('');
 const repo = ref(null), busy = ref(false), error = ref(''), message = ref(''), ready = ref(false), serverUrl = ref(''), truncated = ref(false);
 const sharedBusy = ref(false);
@@ -59,6 +62,7 @@ async function reload() {
   const next = await api('bootstrap');
   if (next.scope !== state.value.scope) { resetWorkspace(); authorId.value = ''; }
   state.value = next; serverUrl.value = next.settings.serverUrl;
+  if (next.live) live.value = next.live;
 }
 function switchPage(next) {
   if (busy.value || sharedBusy.value || gitBusy.value) return;
@@ -154,14 +158,20 @@ async function saveNote() {
 async function refresh() {
   await run(async () => { repo.value = await api('status', state.value.scope, current.value); await loadDirectory(relative.value); message.value = '仓库状态已刷新'; });
 }
-let unsubscribe, unsubscribeConfirmation;
+let unsubscribe, unsubscribeConfirmation, unsubscribeLive;
 onMounted(async () => {
   unsubscribe = window.tcw?.onCloneProgress(progress => { cloneProgress.value = progress; });
   unsubscribeConfirmation = window.tcw?.onOperationConfirmation(request => { confirmation.value = request; });
+  unsubscribeLive = window.tcw?.onLive(update => {
+    live.value = update;
+    if (update.state === 'offline' && state.value.user) {
+      reload().catch(failure => { error.value = failure.message; });
+    }
+  });
   await run(reload);
   ready.value = true;
 });
-onBeforeUnmount(() => { unsubscribe?.(); unsubscribeConfirmation?.(); });
+onBeforeUnmount(() => { unsubscribe?.(); unsubscribeConfirmation?.(); unsubscribeLive?.(); });
 window.addEventListener('beforeunload', event => { if (changed.value) { event.preventDefault(); event.returnValue = ''; } });
 </script>
 
@@ -172,11 +182,11 @@ window.addEventListener('beforeunload', event => { if (changed.value) { event.pr
       <div class="brand"><span class="logo" aria-hidden="true">T</span><span>协作工作台</span></div>
       <nav class="sidebar-nav" aria-label="主导航">
         <button title="本地工作区" :class="['nav', { active: page === 'workspace' }]" :aria-current="page === 'workspace' ? 'page' : undefined" @click="switchPage('workspace')">▦ <span>本地工作区</span></button>
-        <button title="协作项目" :class="['nav', { active: page === 'projects' }]" :aria-current="page === 'projects' ? 'page' : undefined" @click="switchPage('projects')">◷ <span>协作项目</span></button>
+        <button title="协作项目" :class="['nav', { active: page === 'projects' }]" :aria-current="page === 'projects' ? 'page' : undefined" @click="switchPage('projects')">◷ <span>协作项目</span><small v-if="unread" class="nav-unread" :aria-label="unread + ' 条未读'">{{ unread > 99 ? '99+' : unread }}</small></button>
       </nav>
       <div class="sidebar-bottom">
         <button title="设置" :class="['nav', { active: page === 'settings' }]" :aria-current="page === 'settings' ? 'page' : undefined" @click="switchPage('settings')">⚙ <span>设置</span></button>
-        <div class="version">TCW <span>v{{ state.version || '0.4.7' }}</span></div>
+        <div class="version">TCW <span>v{{ state.version || '0.5.0' }}</span></div>
       </div>
     </aside>
     <main>
@@ -292,7 +302,7 @@ window.addEventListener('beforeunload', event => { if (changed.value) { event.pr
             </section>
           </div>
         </template>
-        <Projects v-if="page === 'projects'" :user="state.user" :server-url="state.settings.serverUrl" :api="api" :sync-session="reload" :allow-switch="allowLeave" :scope="state.scope" :workspaces="state.workspaces" :git-bindings="state.gitBindings" :bind-git="bindGit" @pending="sharedBusy = $event" />
+        <Projects v-if="page === 'projects'" :user="state.user" :server-url="state.settings.serverUrl" :api="api" :sync-session="reload" :allow-switch="allowLeave" :scope="state.scope" :workspaces="state.workspaces" :git-bindings="state.gitBindings" :bind-git="bindGit" :live="live" @pending="sharedBusy = $event" />
       </div>
     </main>
   </div>

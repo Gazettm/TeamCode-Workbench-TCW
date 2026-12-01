@@ -55,6 +55,7 @@ async function exerciseProjects() {
   press('.sidebar .nav','◷ 协作项目');
   await wait(() => document.querySelector('.login-panel'), 'login form');
   await registerLogin('desktop_a_' + suffix, '联调组长');
+  await wait(() => document.querySelector('.live-label')?.textContent==='实时已连接','connect live websocket');
   const signedIn = (await window.tcw.bootstrap()).data;
   if (signedIn.scope === offline.scope || signedIn.workspaces.length || Object.keys(signedIn.notes).length) {
     throw new Error('Offline notes leaked into signed-in scope');
@@ -154,6 +155,12 @@ async function exerciseProjects() {
   await new Promise(resolve=>setTimeout(resolve,30));
   press('.task-detail button','提交验收');
   await wait(()=>taskReady('待验收') && taskButton('委派复核'),'submit task');
+  if (!/^[a-f0-9]{40}$/.test(document.querySelector('.review-commit code')?.textContent || '')) throw new Error('Missing Git submission ID');
+  await openView('contributions');
+  await wait(()=>document.querySelector('[aria-label="待验收"] li')?.textContent.includes('桌面验收闭环'),'pending contribution');
+  if (document.querySelector('[aria-label="已验收"] li')) throw new Error('Pending submission counted as accepted');
+  await openView('tasks');
+  await wait(()=>taskReady('待验收') && taskButton('委派复核')?.disabled,'return to pending task');
   const reviewerSelect=document.querySelector('.task-detail select');
   const options=[...reviewerSelect.options].map(option=>option.value).filter(Boolean);
   if (options.length!==1 || options[0]!==reviewer.id) throw new Error('Invalid reviewer choices');
@@ -169,6 +176,10 @@ async function exerciseProjects() {
   await wait(()=>taskReady('待验收') && taskButton('验收通过') && !taskButton('验收通过').disabled,'revoke and unlock');
   press('.task-detail button','验收通过');
   await wait(()=>taskReady('已完成'),'accept task');
+  await openView('contributions');
+  await wait(()=>document.querySelector('[aria-label="已验收"] li')?.textContent.includes('桌面验收闭环'),'accepted contribution');
+  await openView('tasks');
+  await wait(()=>taskReady('已完成'),'return to completed task');
   const filter=document.querySelector('#task-status-filter');
   filter.value='OPEN';
   filter.dispatchEvent(new Event('change',{bubbles:true}));
@@ -181,7 +192,7 @@ async function exerciseProjects() {
   await openView('tasks');
   await wait(()=>taskReady('已完成'),'return to task details');
   confirmDialog.disconnect();
-  return { accountScope: true, ownerCreated: true, projectSwitch: true, memberJoined: true, taskLifecycle:true, reviewDelegation:true, taskBranch:true, taskProgress:true, taskFilter:true, projectTabs:true };
+  return { accountScope: true, ownerCreated: true, projectSwitch: true, memberJoined: true, taskLifecycle:true, reviewDelegation:true, taskBranch:true, taskProgress:true, taskFilter:true, projectTabs:true, live:true, contributions:true, commitId:true };
 }
 
 async function runProjectSmoke(window) {

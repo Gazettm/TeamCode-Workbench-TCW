@@ -66,7 +66,10 @@ class AuthService {
 
     Principal require(String authorization) {
         if (authorization == null || !authorization.matches("Bearer [A-Za-z0-9_-]{43}")) throw ApiFailure.session();
-        var digest = Secrets.digest(authorization.substring(7));
+        return requireHash(Secrets.digest(authorization.substring(7)));
+    }
+
+    Principal requireHash(String digest) {
         var user = jdbc.query("""
             SELECT u.id, u.username, u.display_name
             FROM auth_sessions s JOIN app_users u ON s.user_id = u.id

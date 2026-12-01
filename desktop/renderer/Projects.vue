@@ -1,10 +1,11 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue';
 import Tasks from './Tasks.vue';
+import Contributions from './Contributions.vue';
 
 const props = defineProps({
   user: Object, serverUrl: String, api: Function, syncSession: Function, allowSwitch: Function,
-  scope: String, workspaces: Array, gitBindings: Object, bindGit: Function
+  scope: String, workspaces: Array, gitBindings: Object, bindGit: Function, live: Object
 });
 const emit = defineEmits(['pending']);
 const mode = ref('login');
@@ -14,9 +15,14 @@ const newName = ref(''), inviteCode = ref(''), validHours = ref(24), issued = re
 const busy = ref(false), error = ref(''), message = ref('');
 const taskBusy = ref(false), view = ref('tasks'), projectForm = ref(null);
 const pending = computed(() => busy.value || taskBusy.value);
-const views = { tasks: '任务', members: '成员与仓库', activity: '动态' };
+const views = { tasks: '任务', members: '成员与仓库', activity: '动态', contributions: '贡献' };
 watch(pending, value => emit('pending', value));
 const active = computed(() => projects.value.find(item => item.id === projectId.value));
+const activity = computed(() => new Map(props.live.scope === props.scope
+  ? props.live.projects.map(project => [project.projectId, project]) : []));
+const currentActivity = computed(() => activity.value.get(projectId.value));
+const liveLabel = computed(() => ({ online: '实时已连接', connecting: '正在连接实时更新',
+  reconnecting: '实时连接中断，正在重连，可手动刷新' }[props.live.state] || '实时未连接'));
 const binding = computed(() => props.gitBindings[projectId.value]);
 const boundWorkspace = computed(() => props.workspaces.find(item => item.id === binding.value?.workspaceId));
 const roleLabel = role => role === 'OWNER' ? '组长' : '组员';
@@ -52,7 +58,17 @@ async function openProject(id) {
 async function refresh(preferred = projectId.value) {
   projects.value = await call('projects');
   await openProject(projects.value.some(item => item.id === preferred) ? preferred : projects.value[0]?.id);
+  if (props.live.state !== 'online') await call('activityFeed').catch(() => {});
 }
+const membership = computed(() => props.live.state === 'online' && props.live.scope === props.scope
+  ? props.live.projects.map(item => item.projectId).sort().join(',') : null);
+let handledMembership;
+watch([membership, pending], ([ids, isPending]) => {
+  if (ids === null) { handledMembership = null; return; }
+  if (!props.user || isPending || ids === handledMembership) return;
+  handledMembership = ids;
+  if (ids !== projects.value.map(item => item.id).sort().join(',')) run(() => refresh());
+});
 function authenticate() {
   if (mode.value === 'login' && !props.allowSwitch()) return;
   return run(async () => {
@@ -142,7 +158,7 @@ onMounted(() => { if (props.user) run(() => refresh()); });
     </section>
     <template v-else>
       <div class="identity-line panel">
-        <div><strong>{{ user.displayName }}</strong> <span>· @{{ user.username }}</span></div>
+        <div><strong>{{ user.displayName }}</strong> <span>· @{{ user.username }}</span><small class="live-label" role="status">{{ liveLabel }}</small></div>
         <div class="button-line"><button :disabled="pending" @click="run(() => refresh())">刷新项目与成员</button>
           <button :disabled="pending" @click="signOut">退出登录</button></div>
       </div>
@@ -153,6 +169,7 @@ onMounted(() => { if (props.user) run(() => refresh()); });
           <div v-else class="project-choices">
             <button v-for="project in projects" :key="project.id" type="button" :class="['project-choice', { 'current-project': project.id === projectId }]" :aria-pressed="project.id === projectId" :disabled="pending" @click="run(() => openProject(project.id))">
               <span>{{ project.name }}</span><small>{{ roleLabel(project.role) }}</small>
+              <small v-if="activity.get(project.id)?.unread" class="unread-pill">{{ activity.get(project.id).unread }} 未读</small>
             </button>
           </div>
           <div class="button-line project-actions">
@@ -174,7 +191,9 @@ onMounted(() => { if (props.user) run(() => refresh()); });
           <div class="project-header panel">
             <div class="project-title"><h2>{{ active.name }}</h2><span class="badge">{{ roleLabel(active.role) }}</span></div>
             <nav class="view-tabs" aria-label="项目视图">
-              <button v-for="(label, key) in views" :id="'project-' + key + '-view'" :key="key" :aria-pressed="view === key" :disabled="pending" @click="view = key">{{ label }}</button>
+              <button v-for="(label, key) in views" :id="'project-' + key + '-view'" :key="key" :aria-pressed="view === key" :disabled="pending" @click="view = key">
+                {{ label }}<small v-if="key === 'activity' && currentActivity?.unread" class="unread-pill">{{ currentActivity.unread }}</small>
+              </button>
             </nav>
           </div>
           <section v-if="view === 'members'" class="panel project-members">
@@ -213,7 +232,9 @@ onMounted(() => { if (props.user) run(() => refresh()); });
             </ul>
           </template>
           </section>
-          <Tasks v-if="active" v-show="view !== 'members'" :key="active.id" :view="view" :project="active" :user="user" :members="members" :api="api" :scope="scope" :workspace="boundWorkspace" :branches="binding?.branches" :bind-git="bindGit" @pending="taskBusy = $event" @expired="async()=>{clearProjects();await syncSession()}" />
+          <Tasks v-if="active" v-show="view === 'tasks' || view === 'activity'" :key="active.id" :view="view" :project="active" :user="user" :members="members" :api="api" :scope="scope" :workspace="boundWorkspace" :branches="binding?.branches" :bind-git="bindGit"
+            :activity="currentActivity" @pending="taskBusy = $event" @expired="async()=>{clearProjects();await syncSession()}" />
+          <Contributions v-if="view === 'contributions'" :key="active.id" :project="active.id" :user="user.id" :members="members" :revision="currentActivity?.latest" :api="api" />
         </section>
         <section v-else class="panel empty"><h2>选择或加入项目</h2><p>在左侧创建新项目，或者使用组长发给你的邀请码。</p></section>
       </div>

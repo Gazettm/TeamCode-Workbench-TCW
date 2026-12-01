@@ -1,12 +1,13 @@
 <script setup>
 import { ref, computed, inject, onMounted, watch } from 'vue';
-const props=defineProps({project:Object,user:Object,members:Array,api:Function,scope:String,workspace:Object,branches:Object,bindGit:Function,view:String});
+const props=defineProps({project:Object,user:Object,members:Array,api:Function,scope:String,workspace:Object,branches:Object,bindGit:Function,view:String,activity:Object});
 const emit=defineEmits(['pending','expired']);
 const confirmAction=inject('confirmAction');
 const tasks=ref([]), activities=ref([]), selected=ref(null), rounds=ref([]);
 const busy=ref(false), error=ref(''), message=ref('');
 const title=ref(''), description=ref(''), assignee=ref(''), due=ref('');
-const text=ref(''), member=ref(''), revisedDue=ref('');
+const text=ref(''), member=ref(''), revisedDue=ref(''), commitId=ref('');
+const moreActivities=ref(false);
 const filter=ref('all'), showCreate=ref(false);
 const owner=computed(()=>props.project.role==='OWNER');
 const labels={OPEN:'待领取',ASSIGNED:'已指派',IN_PROGRESS:'进行中',IN_REVIEW:'待验收',DONE:'已完成',CANCELED:'已取消'};
@@ -23,6 +24,8 @@ const canReview=computed(()=>!owner.value && !mine.value && pendingRound.value?.
 const terminal=computed(()=>['DONE','CANCELED'].includes(selected.value?.status));
 const gitInfo=ref(null), gitBranch=ref('');
 const taskBranch=computed(()=>props.branches?.[selected.value?.id]);
+const currentCommit=computed(()=>taskBranch.value && gitInfo.value?.branch===taskBranch.value ? gitInfo.value.head : '');
+const invalidCommit=computed(()=>commitId.value && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commitId.value));
 const otherUpstream=computed(()=>gitInfo.value?.upstream && gitInfo.value.upstream.destination!=='refs/heads/'+taskBranch.value);
 const gitProgress=computed(()=>{
  const info=gitInfo.value;
@@ -87,25 +90,35 @@ const branchOperation=kind=>run(async()=>{
  await checkGit();
  message.value=kind==='push' ? '任务分支已推送。' : '任务分支已更新。';
 });
-async function load() {
+let lastRevision;
+async function load(updateLocal=true) {
+ lastRevision=props.activity?.latest;
  tasks.value=await call('tasks');
  if(selected.value) {
   selected.value=tasks.value.find(t=>t.id===selected.value.id)||null;
   rounds.value=selected.value?await call('rounds',{taskId:selected.value.id}):[];
  }
- activities.value=await call('activities');
- if(selected.value)await checkGit();
+ const recent=await call('activities');
+ const known=new Set(recent.map(item=>item.id));
+ if(activities.value.length>100 && activities.value.some(item=>known.has(item.id))){
+  activities.value=[...recent,...activities.value.filter(item=>!known.has(item.id))];
+ } else {
+  activities.value=recent;
+  moreActivities.value=recent.length===100;
+ }
+ if(selected.value && updateLocal)await checkGit();
 }
-async function run(action) {
+async function run(action, quiet=false) {
  if(busy.value)return;
- busy.value=true;emit('pending',true);error.value='';message.value='';
+ busy.value=true;emit('pending',true);
+ if(!quiet){error.value='';message.value='';}
  try{await action();}
  catch(e){error.value=e.message;if(e.code==='SESSION_EXPIRED')emit('expired');}
  finally{busy.value=false;emit('pending',false);}
 }
 const choose=t=>run(async()=>{
  const taskRounds=await call('rounds',{taskId:t.id});
- selected.value=t;rounds.value=taskRounds;text.value='';member.value='';revisedDue.value='';gitBranch.value='';
+ selected.value=t;rounds.value=taskRounds;text.value='';member.value='';revisedDue.value='';gitBranch.value='';commitId.value='';
  await checkGit();
 });
 const create=()=>run(async()=>{
@@ -117,19 +130,33 @@ async function action(kind) {
  await run(async()=>{
   if(confirmations[kind] && !await confirmAction(confirmations[kind], selected.value.title, kind))return;
   if(kind==='submit'){
+   if(invalidCommit.value) throw new Error('请填写完整的 Git 提交编号。');
    await checkGit();
    const warning=gitWarning();
    if(warning && !await confirmAction('提交验收', warning, 'submit'))return;
   }
+  const submittedCommit=kind==='submit' ? (commitId.value || currentCommit.value) : '';
   try{
-   selected.value=await call('taskAction',{taskId:selected.value.id,version:selected.value.version,action:kind,text:text.value,memberId:member.value||null,dueAt:revisedDue.value?new Date(revisedDue.value).toISOString():null});
+   selected.value=await call('taskAction',{taskId:selected.value.id,version:selected.value.version,action:kind,text:text.value,memberId:member.value||null,dueAt:revisedDue.value?new Date(revisedDue.value).toISOString():null,commitId:submittedCommit});
   }catch(e){await load().catch(()=>{});throw e;}
   if(kind==='delegate' || kind==='revoke-review')member.value='';
-  text.value='';await load();message.value='操作已保存。';
+  text.value='';commitId.value='';await load();message.value='操作已保存。';
  });
 }
 onMounted(()=>run(load));
 watch(()=>props.workspace?.id,()=>{gitBranch.value='';checkGit();});
+watch([()=>props.activity?.latest,busy],([revision,pending])=>{
+ if(!pending && revision!==undefined && revision!==lastRevision) run(()=>load(false),true);
+});
+const markRead=()=>run(async()=>{
+ await call('markActivitiesRead',{through:activities.value[0]?.id || 0});
+ message.value='此前动态已标记为已读。';
+});
+const earlier=()=>run(async()=>{
+ const next=await call('activities',{before:activities.value.at(-1).id});
+ activities.value.push(...next);
+ moreActivities.value=next.length===100;
+});
 </script>
 
 <template>
@@ -195,8 +222,14 @@ watch(()=>props.workspace?.id,()=>{gitBranch.value='';checkGit();});
     <label for="task-operation-text">{{ canReview ? '复核意见' : mine && selected.status==='IN_PROGRESS' ? '成果说明或调整原因' : '任务调整或退回原因' }}</label>
     <textarea id="task-operation-text" v-model="text" maxlength="8000"></textarea>
    </template>
+   <template v-if="mine && selected.status==='IN_PROGRESS'">
+    <label for="task-commit">Git 提交编号（可选）</label>
+    <input id="task-commit" v-model.trim="commitId" :placeholder="currentCommit || '可粘贴完整编号'" maxlength="64">
+    <p v-if="invalidCommit" class="hint">请输入完整的 40 或 64 位 Git 提交编号。</p>
+    <p v-else-if="currentCommit && !commitId" class="hint">提交验收时将记录关联分支的当前提交。</p>
+   </template>
    <div class="button-line">
-    <button v-if="mine && selected.status==='IN_PROGRESS'" class="primary" :disabled="busy||!text.trim()" @click="action('submit')">提交验收</button>
+    <button v-if="mine && selected.status==='IN_PROGRESS'" class="primary" :disabled="busy||!text.trim()||!!invalidCommit" @click="action('submit')">提交验收</button>
     <button v-if="canReview" :disabled="busy||!text.trim()" @click="action('review')">保存复核意见</button>
     <template v-if="owner && selected.status==='IN_REVIEW'"><button class="primary" :disabled="busy||!pendingRound||waitingForOpinion" @click="action('accept')">验收通过</button><button :disabled="busy||!pendingRound||waitingForOpinion||!text.trim()" @click="action('return')">退回</button></template>
    </div>
@@ -223,6 +256,7 @@ watch(()=>props.workspace?.id,()=>{gitBranch.value='';checkGit();});
   <h3>验收历史</h3><article v-for="round in rounds" :key="round.roundNo" class="review-round">
    <strong>第 {{round.roundNo}} 轮 · {{({PENDING:'待验收',ACCEPTED:'已通过',RETURNED:'已退回',CANCELED:'已取消'})[round.decision]}}</strong>
    <p class="task-description">{{round.summary}}</p><p>提交人：{{name(round.submittedBy)}} · {{format(round.submittedAt)}}</p>
+   <p v-if="round.commitId" class="review-commit">Git 提交 <code>{{ round.commitId }}</code></p>
    <p v-if="round.reviewerId">复核者：{{name(round.reviewerId)}}；意见：{{round.opinion||'尚未提交'}}</p>
    <p v-if="round.reason">结论：{{round.reason}} · {{name(round.decidedBy)}}</p>
   </article><p v-if="!rounds.length">尚未提交验收。</p>
@@ -231,9 +265,13 @@ watch(()=>props.workspace?.id,()=>{gitBranch.value='';checkGit();});
  </div>
  </template>
  <section v-else-if="view === 'activity'" class="panel activity-list" aria-label="项目动态">
+  <div v-if="activity?.unread && activities.length" class="section-bar">
+   <p>{{ activity.unread }} 条未读</p>
+   <button type="button" :disabled="busy" @click="markRead">标记此前动态为已读</button>
+  </div>
   <article v-for="a in activities" :key="a.id"><strong>{{a.actorName}} · {{events[a.kind]||a.kind}}</strong><p class="task-description">{{a.detail}}</p><small>{{format(a.occurredAt)}}</small></article>
   <p v-if="!activities.length">暂无任务动态。</p>
-  <button v-if="activities.length>=100" :disabled="busy" @click="run(async()=>{const older=await call('activities',{before:activities[activities.length-1].id});activities.push(...older)})">加载更早动态</button>
+  <button v-if="moreActivities" :disabled="busy" @click="earlier">加载更早动态</button>
  </section>
 </section>
 </template>

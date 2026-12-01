@@ -9,6 +9,14 @@ const branchTools = ref(null), newBranchInput = ref(null);
 const files = ref([]), summary = ref(''), preview = ref(null);
 const moreTools = ref(null), chooseDeletion = ref(false), branchToDelete = ref('');
 const deletableBranches = computed(() => info.value?.branches.filter(name => name !== info.value.branch) || []);
+const remoteHint = computed(() => {
+  const data = info.value;
+  if (!data || data.inProgress) return '';
+  if (data.ahead > 0 && data.behind > 0) return '按最近获取的状态，两边各有独有提交。先获取远程状态并核对提交，再决定如何整合。';
+  if (data.dirty) return '工作区有未提交改动，处理改动后可快进更新。';
+  if (data.behind > 0) return '本地落后于上游，可以先尝试快进更新，再推送。';
+  return '';
+});
 const alignUnavailable = computed(() => {
   const data = info.value;
   if (data?.inProgress) return '请先完成仓库里正在进行的 Git 操作。';
@@ -151,6 +159,7 @@ watch(() => props.workspace.id, () => run(load), { immediate: true });
           </div>
         </div>
         <p v-if="info.inProgress" class="hint">仓库正在合并、变基或处理冲突，请先在终端完成。</p>
+        <p v-else-if="remoteHint" class="hint">{{ remoteHint }}</p>
         <fieldset :disabled="busy || info.inProgress">
         <details ref="branchTools" class="branch-tools">
           <summary>切换或创建分支</summary>
