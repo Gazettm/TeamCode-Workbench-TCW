@@ -60,6 +60,7 @@ button.nav {
   border: 1px solid transparent; background: transparent; color: #dbe5f6; text-align: left; white-space: nowrap; font-size: 16px;
 }
 .nav span { font-size: 14px; }
+.nav-unread { padding: 1px 5px; border-radius: 9px; color: white; background: #a82e29; font-size: 10px; font-weight: 650; }
 button.nav:hover:not(:disabled) { background: #243754; border-color: #314869; }
 button.nav.active { background: #294568; border-color: #486991; color: #fff; }
 .sidebar-bottom { margin-top: auto; }

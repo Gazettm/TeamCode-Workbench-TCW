@@ -44,8 +44,70 @@ async function boundedJson(response) {
 class CollaborationClient {
   #session = null;
   #queue = Promise.resolve();
+  #socket = null;
+  #retry = null;
+  #heartbeat = null;
+  #attempt = 0;
+  live = { scope: 'offline', state: 'offline', projects: [] };
 
-  constructor(store) { this.store = store; }
+  constructor(store, onLive = () => {}) { this.store = store; this.onLive = onLive; }
+
+  #publish(update) {
+    this.live = { ...this.live, ...update };
+    this.onLive(this.live);
+  }
+
+  #changeSession(session) {
+    const old = this.#socket;
+    this.#socket = null;
+    clearTimeout(this.#retry);
+    clearTimeout(this.#heartbeat);
+    old?.close();
+    this.#session = session;
+    this.#attempt = 0;
+    this.#publish({ scope: this.identity().scope, state: session ? 'connecting' : 'offline', projects: [] });
+    if (session) this.#connect(session);
+  }
+
+  #connect(session) {
+    if (this.#session !== session || !this.identity().user) return;
+    const url = new URL(session.base + '/live');
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    const socket = this.#socket = new WebSocket(url);
+    const watch = () => {
+      clearTimeout(this.#heartbeat);
+      this.#heartbeat = setTimeout(() => {
+        if (this.#socket === socket) socket.close();
+      }, 45000);
+      this.#heartbeat.unref();
+    };
+    watch();
+    socket.addEventListener('open', () => {
+      if (this.#socket === socket) socket.send('Bearer ' + session.token);
+    });
+    socket.addEventListener('message', event => {
+      if (this.#socket !== socket || typeof event.data !== 'string' || event.data.length > 1024 * 1024) return;
+      let projects;
+      try {
+        projects = JSON.parse(event.data);
+        if (!Array.isArray(projects) || !projects.every(item => id(item.projectId) &&
+          Number.isSafeInteger(item.latest) && item.latest >= 0 && Number.isSafeInteger(item.unread) && item.unread >= 0)) return;
+      } catch { return; }
+      watch();
+      this.#attempt = 0;
+      this.#publish({ state: 'online', projects });
+    });
+    socket.addEventListener('close', event => {
+      if (this.#socket !== socket) return;
+      this.#socket = null;
+      clearTimeout(this.#heartbeat);
+      if (event.code === 4401) { this.#changeSession(null); return; }
+      this.#publish({ state: 'reconnecting' });
+      const delay = Math.min(20000, 1000 * 2 ** Math.min(this.#attempt++, 5));
+      this.#retry = setTimeout(() => this.#connect(session), delay);
+      this.#retry.unref();
+    });
+  }
 
   serialize(action) {
     const task = this.#queue.then(action);
@@ -54,7 +116,7 @@ class CollaborationClient {
   }
 
   identity() {
-    if (this.#session && this.#session.expires <= Date.now()) this.#session = null;
+    if (this.#session && this.#session.expires <= Date.now()) this.#changeSession(null);
     if (!this.#session) return { scope: 'offline', user: null };
     const { base, user } = this.#session;
     const scope = createHash('sha256').update(base + '\0' + user.id).digest('hex');
@@ -88,7 +150,7 @@ class CollaborationClient {
 
   async #logout() {
     const previous = this.#session;
-    this.#session = null;
+    this.#changeSession(null);
     if (!previous || previous.expires <= Date.now()) return { remote: true };
     try {
       await this.#http(previous.base, 'POST', '/api/auth/logout', undefined, previous.token);
@@ -129,15 +191,22 @@ class CollaborationClient {
           throw new Error('服务返回的登录结果不正确。');
         }
         const user = { id: id(result.user.id), username: result.user.username, displayName: result.user.displayName };
-        this.#session = { base, token: result.token, expires, user };
+        this.#changeSession({ base, token: result.token, expires, user });
         return this.identity();
       }
       if (!this.identity().user || this.#session.base !== base) {
-        this.#session = null;
+        if (this.#session) this.#changeSession(null);
         throw new SessionExpired();
       }
       let route, method = 'GET', body;
       switch (operation) {
+        case 'activityFeed': route = '/api/activity-feed'; break;
+        case 'markActivitiesRead':
+          if (!Number.isSafeInteger(input.through) || input.through < 0) throw new Error('动态编号无效。');
+          route = '/api/projects/' + id(input.projectId) + '/activities/read'; method = 'POST';
+          body = { through: input.through }; break;
+        case 'contributions':
+          route = '/api/projects/' + id(input.projectId) + '/contributions?memberId=' + id(input.memberId); break;
         case 'tasks': route = '/api/projects/' + id(input.projectId) + '/tasks'; break;
         case 'activities': {
           route = '/api/projects/' + id(input.projectId) + '/activities';
@@ -156,7 +225,8 @@ class CollaborationClient {
           if (!['claim','start','submit','delegate','revoke-review','review','accept','return','assign','deadline','cancel'].includes(input.action)
               || !Number.isSafeInteger(input.version) || input.version < 0) throw new Error('任务操作或版本无效。');
           route = '/api/projects/' + id(input.projectId) + '/tasks/' + id(input.taskId) + '/' + input.action;
-          method = 'POST'; body = { version: input.version, text: input.text || null, memberId: input.memberId ? id(input.memberId) : null, dueAt: input.dueAt || null }; break;
+          method = 'POST'; body = { version: input.version, text: input.text || null, memberId: input.memberId ? id(input.memberId) : null, dueAt: input.dueAt || null,
+            ...(input.action === 'submit' && input.commitId ? { commitId: text(input.commitId, 64) } : {}) }; break;
         }
         case 'removeMember': route = '/api/projects/' + id(input.projectId) + '/members/' + id(input.memberId) + '/remove'; method = 'POST'; body = {reason:text(input.reason,2000)}; break;
         case 'projects': route = '/api/projects'; break;
@@ -176,9 +246,17 @@ class CollaborationClient {
         case 'join': route = '/api/invitations/join'; method = 'POST'; body = { code: text(input.code, 128).trim() }; break;
         default: throw new Error('不支持该协作操作。');
       }
-      try { return await this.#http(base, method, route, body, this.#session.token); }
+      try {
+        const result = await this.#http(base, method, route, body, this.#session.token);
+        if (operation === 'markActivitiesRead') {
+          const projects = await this.#http(base, 'GET', '/api/activity-feed', undefined, this.#session.token).catch(() => null);
+          if (projects) this.#publish({ projects });
+        }
+        if (operation === 'activityFeed') this.#publish({ projects: result });
+        return result;
+      }
       catch (error) {
-        if (error instanceof SessionExpired) this.#session = null;
+        if (error instanceof SessionExpired) this.#changeSession(null);
         throw error;
       }
     });

@@ -20,6 +20,11 @@ contextBridge.exposeInMainWorld('tcw', Object.freeze({
     ipcRenderer.on('workspace:clone-progress', listener);
     return () => ipcRenderer.removeListener('workspace:clone-progress', listener);
   },
+  onLive: callback => {
+    const listener = (_event, live) => callback(live);
+    ipcRenderer.on('collaboration:live', listener);
+    return () => ipcRenderer.removeListener('collaboration:live', listener);
+  },
   saveNote: (scope, id, relative, text) => ipcRenderer.invoke('note:save', scope, id, relative, text),
   saveSettings: serverUrl => ipcRenderer.invoke('settings:save', serverUrl),
   collaborate: (operation, input) => ipcRenderer.invoke('collaboration', operation, input)

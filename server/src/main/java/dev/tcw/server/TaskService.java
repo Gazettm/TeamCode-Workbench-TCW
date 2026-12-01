@@ -17,10 +17,12 @@ class TaskService {
     record Task(String id,String projectId,String title,String description,String status,String assigneeId,
                 Instant dueAt,long version,int roundNo,boolean overdue) {}
     record Round(int roundNo,String submittedBy,String summary,String reviewerId,String opinion,String decision,
-                 String reason,String decidedBy,Instant submittedAt,Instant decidedAt) {}
+                 String reason,String decidedBy,Instant submittedAt,Instant decidedAt,String commitId) {}
     record Activity(long id,String taskId,String actorId,String actorName,String kind,String detail,Instant occurredAt) {}
     record Create(String title,String description,String assigneeId,Instant dueAt) {}
-    record Change(long version,String text,String memberId,Instant dueAt) {}
+    record Change(long version,String text,String memberId,Instant dueAt,String commitId) {}
+    record Contribution(String taskId,String title,String status,int roundNo) {}
+    record Contributions(List<Contribution> working,List<Contribution> pending,List<Contribution> accepted,List<Contribution> reviews) {}
 
     private void lockProject(String p,String u) {
         // All membership-changing and task writes lock project first, then task.
@@ -93,7 +95,8 @@ class TaskService {
                 if(!u.equals(assignee)) forbidden("只有任务负责人可以提交验收。");
                 if(!status.equals("IN_PROGRESS")) conflict();
                 detail=required(input.text(),8000); round++;
-                db.update("INSERT INTO task_rounds(task_id,round_no,submitted_by,summary) VALUES (?,?,?,?)",id,round,u,detail);
+                db.update("INSERT INTO task_rounds(task_id,round_no,submitted_by,summary,commit_id) VALUES (?,?,?,?,?)",
+                    id,round,u,detail,input.commitId()==null?null:input.commitId().toLowerCase(Locale.ROOT));
                 status="IN_REVIEW";
             }
             case "delegate" -> {
@@ -165,7 +168,7 @@ class TaskService {
             var decided=rs.getTimestamp("decided_at");
             return new Round(rs.getInt("round_no"),rs.getString("submitted_by"),rs.getString("summary"),rs.getString("reviewer_id"),
                 rs.getString("opinion"),rs.getString("decision"),rs.getString("reason"),rs.getString("decided_by"),
-                rs.getTimestamp("submitted_at").toInstant(),decided==null?null:decided.toInstant());
+                rs.getTimestamp("submitted_at").toInstant(),decided==null?null:decided.toInstant(),rs.getString("commit_id"));
         },id);
     }
     @Transactional(readOnly=true)
@@ -174,6 +177,29 @@ class TaskService {
         return db.query("SELECT a.*,u.display_name FROM activities a JOIN app_users u ON a.actor_id=u.id WHERE project_id=? AND a.id<? ORDER BY a.id DESC LIMIT 100",
             (rs,i)->new Activity(rs.getLong("id"),rs.getString("task_id"),rs.getString("actor_id"),rs.getString("display_name"),
                 rs.getString("kind"),rs.getString("detail"),rs.getTimestamp("occurred_at").toInstant()),p,before);
+    }
+    @Transactional(readOnly=true)
+    Contributions contributions(String p,String u,String member) {
+        projects.requireMember(p,u);
+        validMember(p,member);
+        var working=db.query("""
+            SELECT id,title,status,round_no FROM tasks
+            WHERE project_id=? AND assignee_id=? AND status IN ('ASSIGNED','IN_PROGRESS')
+            ORDER BY created_at DESC,id LIMIT 500
+            """,(rs,i)->new Contribution(rs.getString(1),rs.getString(2),rs.getString(3),rs.getInt(4)),p,member);
+        var reviews=db.query("""
+            SELECT t.id,t.title,r.decision,r.round_no FROM task_rounds r JOIN tasks t ON t.id=r.task_id
+            WHERE t.project_id=? AND r.reviewer_id=? AND r.opinion IS NOT NULL
+            ORDER BY r.submitted_at DESC,t.id,r.round_no DESC LIMIT 500
+            """,(rs,i)->new Contribution(rs.getString(1),rs.getString(2),rs.getString(3),rs.getInt(4)),p,member);
+        return new Contributions(working, submissions(p,member,"PENDING"), submissions(p,member,"ACCEPTED"), reviews);
+    }
+    private List<Contribution> submissions(String project, String member, String decision) {
+        return db.query("""
+            SELECT t.id,t.title,r.decision,r.round_no FROM task_rounds r JOIN tasks t ON t.id=r.task_id
+            WHERE t.project_id=? AND r.submitted_by=? AND r.decision=? AND r.round_no=t.round_no
+            ORDER BY r.submitted_at DESC,t.id LIMIT 500
+            """, (rs,i)->new Contribution(rs.getString(1),rs.getString(2),rs.getString(3),rs.getInt(4)), project, member, decision);
     }
     @Transactional
     void remove(String p,String member,String u,String reason) {

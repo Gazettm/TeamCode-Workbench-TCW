@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Tray, Menu, Notification } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const { randomUUID } = require('node:crypto');
@@ -10,10 +10,55 @@ const smoke = process.argv.includes('--smoke');
 if (!smoke && !app.requestSingleInstanceLock()) app.exit(0);
 if (smoke) app.setPath('userData', path.join(app.getPath('temp'), `tcw-smoke-${process.pid}`));
 let window;
+app.on('second-instance', () => {
+  if (!window || window.isDestroyed()) return;
+  window.show();
+  window.focus();
+});
 app.whenReady().then(async () => {
+  app.setAppUserModelId('TeamCode.Workbench');
   const dataPath = app.getPath('userData');
   const store = new Store(dataPath);
-  const collaboration = new CollaborationClient(store);
+  let tray, exitRequested = false, lastLive, backgroundNotice;
+  const collaboration = new CollaborationClient(store, live => {
+    if (!window || window.isDestroyed()) return;
+    window.webContents.send('collaboration:live', live);
+    const unread = live.projects.reduce((total, project) => total + project.unread, 0);
+    tray?.setToolTip(unread ? '协作工作台 · ' + unread + ' 条未读动态' : '协作工作台');
+    const newActivity = live.scope === lastLive?.scope && lastLive.projects.length && live.projects.some(project => {
+      const previous = lastLive.projects.find(item => item.projectId === project.projectId);
+      return previous && project.latest > previous.latest && project.unread > previous.unread;
+    });
+    lastLive = live;
+    if (!smoke && tray && !window.isVisible() && newActivity && Notification.isSupported()) {
+      backgroundNotice?.close();
+      backgroundNotice = new Notification({ title: '协作工作台', body: '项目有新动态，当前共有 ' + unread + ' 条未读。' });
+      backgroundNotice.on('click', restoreWindow);
+      backgroundNotice.show();
+    }
+  });
+  function restoreWindow() {
+    window.show();
+    window.focus();
+  }
+  function requestExit() {
+    exitRequested = true;
+    window.close();
+  }
+  async function keepInBackground() {
+    if (!tray || tray.isDestroyed()) {
+      const icon = await app.getFileIcon(process.execPath, { size: 'small' });
+      if (window.isDestroyed()) return;
+      tray = new Tray(icon);
+      tray.setToolTip('协作工作台');
+      tray.setContextMenu(Menu.buildFromTemplate([
+        { label: '打开协作工作台', click: restoreWindow },
+        { label: '彻底退出', click: requestExit }
+      ]));
+      tray.on('click', restoreWindow);
+    }
+    window.hide();
+  }
   const stores = new Map([['offline', store]]);
   let clone;
   let closeAfterClone = false;
@@ -67,7 +112,8 @@ app.whenReady().then(async () => {
     const { workspaces, notes, gitBindings = {} } = await local.read();
     const { settings } = await store.read();
     if (identity.scope !== collaboration.identity().scope) throw new Error('登录状态已变化，请重试。');
-    return { workspaces, notes, gitBindings, settings, ...identity, version: app.getVersion(), dataPath: path.dirname(local.file) };
+    return { workspaces, notes, gitBindings, settings, ...identity, live: collaboration.live,
+      version: app.getVersion(), dataPath: path.dirname(local.file) };
   });
   handle('workspace:import', async scope => {
     workbench(scope);
@@ -131,6 +177,20 @@ app.whenReady().then(async () => {
   window.webContents.on('will-navigate', event => event.preventDefault());
   window.webContents.on('will-attach-webview', event => event.preventDefault());
   window.on('close', event => {
+    if (!exitRequested && !smoke) {
+      const choice = dialog.showMessageBoxSync(window, {
+        type: 'question', message: '关闭协作工作台', detail: '保留后台可继续接收项目动态，也可以从托盘恢复窗口。',
+        buttons: ['取消', '保留后台', '彻底退出'], defaultId: 0, cancelId: 0, noLink: true
+      });
+      if (choice !== 2) {
+        event.preventDefault();
+        if (choice === 1) keepInBackground().catch(() => {
+          dialog.showMessageBox(window, { type: 'error', message: '暂时无法创建托盘图标，窗口已保留。' });
+        });
+        return;
+      }
+      exitRequested = true;
+    }
     if (!clone) return;
     event.preventDefault();
     closeAfterClone = true;
@@ -142,7 +202,9 @@ app.whenReady().then(async () => {
   window.webContents.on('will-prevent-unload', event => {
     const choice = dialog.showMessageBoxSync(window, { type: 'question', buttons: ['继续编辑', '放弃修改并退出'], defaultId: 0, cancelId: 0, message: '个人备注尚未保存', detail: '退出会丢失本次未保存的备注修改。' });
     if (choice === 1) event.preventDefault();
+    else exitRequested = false;
   });
+  window.on('closed', () => { tray?.destroy(); backgroundNotice?.close(); });
   window.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   await window.loadFile(path.join(__dirname, '../dist/index.html'));
   if (smoke) {
@@ -439,11 +501,19 @@ app.whenReady().then(async () => {
       if (process.env.TCW_SMOKE_SERVER_URL) {
         evidence.collaboration = await require('./project-smoke.cjs').runProjectSmoke(window);
         await captureLayout('tasks', '.task-layout');
+        await window.webContents.executeJavaScript("document.querySelector('#project-contributions-view').click()");
+        await captureLayout('contributions', '.contribution-panel');
       }
+      restoreWindow();
+      await keepInBackground();
+      if (window.isVisible() || !tray || tray.isDestroyed()) throw new Error('保留后台未正确隐藏窗口或创建托盘');
+      restoreWindow();
+      if (!window.isVisible()) throw new Error('托盘恢复窗口失败');
+      evidence.tray = true;
       evidence.layouts = layouts;
       await fs.writeFile('test-results/smoke.json', JSON.stringify(evidence, null, 2));
       console.log('Electron smoke PASS: Vue 页面已加载、受限桥接可用、页面无 Node 权限');
-      app.exit(0);
+      requestExit();
     } catch (error) { console.error(error); app.exit(1); }
   }
 }).catch(error => { console.error(error); app.exit(1); });
